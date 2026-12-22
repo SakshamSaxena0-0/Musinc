@@ -435,7 +435,8 @@ mod tests {
         }
     }
 
-    /// Writes ONE small file to the phone ("<first storage>/Musinc test/musinc-test.txt") and reads it back.
+    /// Writes ONE small file to the phone ("<first storage>/Musinc test/musinc-test-<n>.txt"), reads it back,
+    /// then deletes that same file (the empty "Musinc test" folder stays).
     /// Only run with the phone owner's OK: `cargo test mtp_push_live -- --ignored --nocapture`
     #[test]
     #[ignore]
@@ -457,5 +458,11 @@ mod tests {
         m.pull(&remote, &back).expect("pull back");
         assert_eq!(std::fs::read(&back).unwrap(), data);
         println!("pushed and read back {remote}: identical");
+        // Then delete exactly that file again, and check it's gone.
+        m.delete(&remote).expect("delete");
+        drop(m);
+        let mut m = super::Mtp::open(&d.id).unwrap();
+        assert!(m.resolve(&remote).unwrap().is_none(), "still on the phone after delete");
+        println!("deleted {remote} again");
     }
 }
