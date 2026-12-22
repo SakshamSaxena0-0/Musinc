@@ -13,10 +13,10 @@ use std::path::Path;
 use windows::core::{GUID, HSTRING, PWSTR};
 use windows::Win32::Devices::PortableDevices::*;
 use windows::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE, PROPERTYKEY};
-use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
+use windows::Win32::System::Com::StructuredStorage::{PropVariantClear, PROPVARIANT};
 use windows::Win32::System::Variant::VT_LPWSTR;
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IStream, CLSCTX_INPROC_SERVER,
+    CoCreateInstance, CoInitializeEx, CoTaskMemAlloc, CoTaskMemFree, CoUninitialize, IStream, CLSCTX_INPROC_SERVER,
     COINIT_MULTITHREADED, STGC_DEFAULT, STGM_READ,
 };
 
@@ -346,14 +346,26 @@ impl Mtp {
             let ids: IPortableDevicePropVariantCollection =
                 CoCreateInstance(&PortableDevicePropVariantCollection, None, CLSCTX_INPROC_SERVER)
                     .map_err(|e| err("delete", e))?;
-            let mut wide: Vec<u16> = id.encode_utf16().chain(std::iter::once(0)).collect();
+            // As in Microsoft's WPD sample: the ID string is CoTaskMem-allocated, Add() makes its own
+            // copy, and we clear ours afterwards with PropVariantClear.
+            let wide: Vec<u16> = id.encode_utf16().chain(std::iter::once(0)).collect();
+            let buf = CoTaskMemAlloc(wide.len() * 2) as *mut u16;
+            if buf.is_null() {
+                return Err("out of memory".into());
+            }
+            std::ptr::copy_nonoverlapping(wide.as_ptr(), buf, wide.len());
             let mut pv = PROPVARIANT::default();
             (*pv.Anonymous.Anonymous).vt = VT_LPWSTR;
-            (*pv.Anonymous.Anonymous).Anonymous.pwszVal = PWSTR(wide.as_mut_ptr());
-            ids.Add(&pv).map_err(|e| err("delete", e))?; // Add copies the string
+            (*pv.Anonymous.Anonymous).Anonymous.pwszVal = PWSTR(buf);
+            eprintln!("[mtp delete] add id {id}");
+            let added = ids.Add(&pv);
+            let _ = PropVariantClear(&mut pv);
+            added.map_err(|e| err("delete", e))?;
+            eprintln!("[mtp delete] calling Delete");
             self.content
                 .Delete(PORTABLE_DEVICE_DELETE_NO_RECURSION.0 as u32, &ids, std::ptr::null_mut())
                 .map_err(|e| err("delete", e))?;
+            eprintln!("[mtp delete] Delete returned");
         }
         if let Some((dir, _)) = remote.rsplit_once('/') {
             if let Some(pid) = self.paths.get(&norm(dir).to_lowercase()).cloned() {
@@ -464,5 +476,25 @@ mod tests {
         let mut m = super::Mtp::open(&d.id).unwrap();
         assert!(m.resolve(&remote).unwrap().is_none(), "still on the phone after delete");
         println!("deleted {remote} again");
+    }
+
+    /// Deletes the leftover files of mtp_push_live (only files named musinc-test-*.txt in "Musinc test").
+    #[test]
+    #[ignore]
+    fn mtp_cleanup_live() {
+        let d = super::list_devices().unwrap().into_iter().next().expect("no phone");
+        let mut m = super::Mtp::open(&d.id).unwrap();
+        let st = m.storages().unwrap();
+        let dir = format!("/{}/Musinc test", st[0]);
+        let files = m.list_files(&dir).unwrap();
+        println!("in {dir}: {:?}", files.iter().map(|f| &f.rel).collect::<Vec<_>>());
+        for f in files {
+            if f.rel.starts_with("musinc-test-") && f.rel.ends_with(".txt") && !f.rel.contains('/') {
+                let path = format!("{dir}/{}", f.rel);
+                eprintln!("deleting {path}");
+                m.delete(&path).expect("delete");
+                eprintln!("deleted {path}");
+            }
+        }
     }
 }
