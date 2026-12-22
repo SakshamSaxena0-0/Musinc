@@ -7,8 +7,18 @@ each side, and copies them across with one click. It never deletes or overwrites
 
 Built in Rust with [egui](https://github.com/emilk/egui). Single ~11 MB `.exe`, starts instantly.
 
+<p align="center">
+  <a href="https://github.com/SakshamSaxena0-0/Musinc/releases/latest/download/Musinc.exe">
+    <img alt="Download Musinc for Windows" src="https://img.shields.io/badge/Download-Musinc%20for%20Windows-ECECE8?style=for-the-badge&logo=windows&logoColor=070707&labelColor=ECECE8&color=070707">
+  </a>
+  <br>
+  <sub>Windows 10 / 11 · 64-bit · no installer needed · <a href="https://github.com/SakshamSaxena0-0/Musinc/releases">all releases</a></sub>
+</p>
+
 ## Features
 
+- **Lossless, bit-perfect copies** — songs are copied byte-for-byte, never re-encoded or compressed,
+  so audio quality, tags and album art stay exactly as they were.
 - **Two-way sync** — songs missing on the phone go to the phone, songs missing on the PC come to the PC.
   Or choose *PC → Phone only* / *Phone → PC only*.
 - **Safe by design** — never deletes, never overwrites. Files that exist on both sides with different
@@ -19,14 +29,15 @@ Built in Rust with [egui](https://github.com/emilk/egui). Single ~11 MB `.exe`, 
   names; phone file names that are illegal on Windows (`:`, `?`, …) are made safe and still matched later.
 - **Audio-only filter** — or turn it off to also sync cover art, lyrics (`.lrc`) and playlists.
 - **Live progress** with speed and time left, per-song status, *Retry failed*.
-- Album art, tags and lyrics **embedded** in songs are always copied (files are copied byte-for-byte).
 
 ## Getting started
 
-1. **On the phone (one time):** Settings › About phone › tap **Build number** 7 times, then
+1. **Download** `Musinc.exe` with the button above and run it. Windows SmartScreen may warn about an
+   unrecognised app the first time — choose *More info › Run anyway*.
+2. **On the phone (one time):** Settings › About phone › tap **Build number** 7 times, then
    Settings › Developer options › turn on **USB debugging** (and/or **Wireless debugging** for Wi-Fi).
-2. Plug the phone in and tap **Allow** on the phone.
-3. Open Musinc, choose your PC music folder and the phone folder (default `/sdcard/Music`).
+3. Plug the phone in and tap **Allow** on the phone.
+4. In Musinc, choose your PC music folder and the phone folder (default `/sdcard/Music`).
    It scans by itself — review the list and press **Sync**.
 
 Musinc talks to the phone through Google's `adb` (Android platform-tools). If it isn't installed,
