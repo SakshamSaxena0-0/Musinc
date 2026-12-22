@@ -1817,6 +1817,7 @@ dependencies = [
  "serde_json",
  "unicode-normalization",
  "walkdir",
+ "windows",
 ]
 
 [[package]]

@@ -3,6 +3,10 @@
 mod adb;
 mod app;
 mod config;
+mod history;
+#[cfg(windows)]
+mod mtp;
+mod phone;
 mod sync;
 mod ui_kit;
 

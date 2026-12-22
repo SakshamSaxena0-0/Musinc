@@ -18,12 +18,18 @@ pub fn app_dir() -> PathBuf {
 #[serde(default)]
 pub struct Config {
     pub pc_folder: String,
+    /// Folder on the phone when connected with adb (USB / Wi-Fi debugging).
     pub phone_folder: String,
+    /// Folder on the phone in File transfer mode, e.g. "/Internal shared storage/Music".
+    /// Empty = pick "<first storage>/Music" automatically.
+    pub mtp_folder: String,
     pub device: String,
     pub wifi_address: String,
     pub audio_only: bool,
     pub match_mode: MatchMode,
     pub direction: Direction,
+    /// Delete on one side what was deleted on the other since the last sync.
+    pub sync_deletions: bool,
 }
 
 impl Default for Config {
@@ -31,11 +37,13 @@ impl Default for Config {
         Config {
             pc_folder: String::new(),
             phone_folder: "/sdcard/Music".into(),
+            mtp_folder: String::new(),
             device: String::new(),
             wifi_address: String::new(),
             audio_only: true,
             match_mode: MatchMode::Path,
             direction: Direction::Both,
+            sync_deletions: false,
         }
     }
 }
@@ -44,7 +52,7 @@ impl Config {
     pub fn load() -> Self {
         std::fs::read_to_string(app_dir().join("config.json"))
             .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
+            .and_then(|s| serde_json::from_str(s.trim_start_matches('\u{feff}')).ok())
             .unwrap_or_default()
     }
 

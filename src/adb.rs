@@ -26,18 +26,6 @@ impl Device {
     pub fn wireless(&self) -> bool {
         self.serial.contains(':') || self.serial.contains("_adb-tls-connect")
     }
-    pub fn ready(&self) -> bool {
-        self.state == "device"
-    }
-    pub fn label(&self) -> String {
-        let name = if self.model.is_empty() { self.serial.clone() } else { self.model.replace('_', " ") };
-        let how = if self.wireless() { "Wi-Fi" } else { "USB" };
-        match self.state.as_str() {
-            "device" => format!("{name} ({how})"),
-            "unauthorized" => format!("{name} ({how}) - tap \"Allow\" on the phone"),
-            s => format!("{name} ({how}) - {s}"),
-        }
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -267,6 +255,11 @@ impl Adb {
         Ok(())
     }
 
+    /// Delete one file on the phone (permanent).
+    pub fn delete(&self, serial: &str, remote: &str) -> Result<()> {
+        self.shell(serial, &format!("rm -- {}", sh_quote(remote))).map(|_| ())
+    }
+
     pub fn push(&self, serial: &str, local: &Path, remote: &str) -> Result<()> {
         let local = local.to_string_lossy();
         self.run(Some(serial), &["push", &local, remote])?.into_result().map(|_| ())
@@ -344,9 +337,9 @@ mod tests {
         let d = parse_devices(out);
         assert_eq!(d.len(), 2);
         assert_eq!(d[0].model, "SM_G991B");
-        assert!(d[0].ready() && !d[0].wireless());
-        assert!(!d[1].ready() && d[1].wireless());
-        assert_eq!(d[0].label(), "SM G991B (USB)");
+        assert!(d[0].state == "device" && !d[0].wireless());
+        assert!(d[1].state != "device" && d[1].wireless());
+        assert_eq!(crate::phone::from_adb(&d[0]).label(), "SM G991B · USB debugging");
     }
 
     #[test]

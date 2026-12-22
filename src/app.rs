@@ -11,23 +11,29 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Align, Align2, Color32, Layout, RichText, Sense, Stroke};
 
-use crate::adb::{self, Adb, Device};
+use crate::adb::{self, Adb};
+use crate::history;
+use crate::phone::{self, Conn, Link, PhoneDevice};
 use crate::config::Config;
 use crate::sync::{self, Action, Direction, Entry, Item, MatchMode};
 use crate::ui_kit::{self as k, font, W};
+
+const SYNC_DELETIONS_HELP: &str = "On: a song you delete on one side is deleted on the other side too.\n\
+Musinc remembers what was on both sides at the last sync, asks before deleting anything,\n\
+and sends PC files to the Recycle Bin. Deletions on the phone are permanent.";
 
 const ROW_H: f32 = 52.0;
 
 enum Msg {
     AdbFound(Option<PathBuf>),
     AdbDownloaded(Result<PathBuf, String>),
-    Devices(Result<Vec<Device>, String>),
+    Devices(Vec<PhoneDevice>),
     Log(String),
     Status(String),
     Progress { done: u64, total: u64, index: usize, count: usize, current: String },
     ScanDone(Result<ScanOut, String>),
     ItemDone(usize, Result<(), String>),
-    SyncDone { copied: usize, failed: usize, cancelled: bool, bytes: u64 },
+    SyncDone { copied: usize, deleted: usize, failed: usize, cancelled: bool, bytes: u64 },
     WifiStatus(String, bool),
     Mdns(Vec<String>, Vec<String>),
     Dirs(String, Result<Vec<String>, String>),
@@ -35,6 +41,10 @@ enum Msg {
 
 pub struct ScanOut {
     items: Vec<Item>,
+    /// The phone folder that was actually scanned (filled in when it was chosen automatically).
+    root: String,
+    /// Set when deletion sync was paused for safety.
+    warning: Option<String>,
     pc: (usize, u64),
     phone: (usize, u64),
 }
@@ -78,6 +88,7 @@ enum Filter {
     All,
     ToPhone,
     ToPc,
+    Deletes,
     Differs,
 }
 
@@ -103,9 +114,11 @@ struct Browser {
 /// What a scan was run against, so a sync uses exactly the same folders.
 #[derive(Clone)]
 struct ScanTarget {
-    serial: String,
+    dev: PhoneDevice,
     pc_root: PathBuf,
     phone_root: String,
+    /// The adb-mode folder, used to pick the File transfer folder the first time.
+    adb_folder: String,
 }
 
 struct SyncProgress {
@@ -132,7 +145,8 @@ pub struct App {
     adb: Option<Adb>,
     adb_state: AdbState,
     adb_error: String,
-    devices: Vec<Device>,
+    devices: Vec<PhoneDevice>,
+    polled_once: bool,
     last_ready_serial: Option<String>,
     polling: bool,
     last_poll: Instant,
@@ -150,6 +164,9 @@ pub struct App {
     log: Vec<String>,
     show_log: bool,
     show_help: bool,
+    show_more: bool,
+    /// Waiting for the user to confirm deletions: (on the PC, on the phone).
+    confirm: Option<(usize, usize)>,
     wifi: WifiDialog,
     browser: Browser,
 }
@@ -171,9 +188,10 @@ impl App {
             adb_state: AdbState::Searching,
             adb_error: String::new(),
             devices: Vec::new(),
+            polled_once: false,
             last_ready_serial: None,
             polling: false,
-            last_poll: Instant::now(),
+            last_poll: Instant::now() - Duration::from_secs(60),
             items: Vec::new(),
             stats: None,
             scanned: None,
@@ -188,6 +206,8 @@ impl App {
             log: Vec::new(),
             show_log: false,
             show_help: false,
+            show_more: false,
+            confirm: None,
             browser: Browser::default(),
         };
         app.spawn(|s| s.send(Msg::AdbFound(adb::find_adb())));
@@ -214,18 +234,36 @@ impl App {
         self.toast = Some(Toast { text: text.into(), color, at: Instant::now() });
     }
 
-    fn selected_device(&self) -> Option<&Device> {
-        self.devices.iter().find(|d| d.serial == self.cfg.device)
+    fn selected_device(&self) -> Option<&PhoneDevice> {
+        self.devices.iter().find(|d| d.id == self.cfg.device)
     }
 
-    fn ready_device(&self) -> Option<&Device> {
+    fn ready_device(&self) -> Option<&PhoneDevice> {
         self.selected_device().filter(|d| d.ready())
     }
 
+    fn is_mtp(&self) -> bool {
+        self.ready_device().is_some_and(|d| d.link == Link::Mtp)
+    }
+
+    /// Phone music folder for the current connection type ("" = choose automatically).
     fn phone_root(&self) -> String {
-        let p = self.cfg.phone_folder.trim().replace('\\', "/");
+        let raw = if self.is_mtp() { &self.cfg.mtp_folder } else { &self.cfg.phone_folder };
+        let p = raw.trim().replace('\\', "/");
         let t = p.trim_end_matches('/');
-        if t.is_empty() { "/".into() } else { t.to_string() }
+        if t.is_empty() {
+            if self.is_mtp() { String::new() } else { "/".into() }
+        } else {
+            t.to_string()
+        }
+    }
+
+    fn set_phone_root(&mut self, path: String) {
+        if self.is_mtp() {
+            self.cfg.mtp_folder = path;
+        } else {
+            self.cfg.phone_folder = path;
+        }
     }
 
     fn pc_ok(&self) -> bool {
@@ -234,14 +272,14 @@ impl App {
 
     /// What is stopping a scan, in plain words (None = good to go).
     fn blocker(&self) -> Option<&'static str> {
-        match self.adb_state {
-            AdbState::Searching => return Some("Getting ready…"),
-            AdbState::Missing | AdbState::Downloading => return Some("Finish the one-time setup to begin"),
-            AdbState::Ready => {}
+        if !self.polled_once {
+            return Some("Looking for your phone…");
         }
         if self.ready_device().is_none() {
             return Some(if self.devices.iter().any(|d| d.state == "unauthorized") {
                 "Tap \"Allow\" on your phone"
+            } else if self.devices.iter().any(|d| d.state == "locked") {
+                "Unlock your phone and choose \"File transfer\""
             } else {
                 "Connect your phone to start"
             });
@@ -252,12 +290,15 @@ impl App {
         None
     }
 
-    fn counts(&self) -> ((usize, u64), (usize, u64), usize) {
+    /// (to phone, to PC, conflicts, deletions)
+    fn counts(&self) -> ((usize, u64), (usize, u64), usize, usize) {
         let mut tp = (0, 0);
         let mut tc = (0, 0);
         let mut df = 0;
+        let mut del = 0;
         for i in &self.items {
             match i.action {
+                Action::DeletePc | Action::DeletePhone => del += 1,
                 Action::ToPhone => {
                     tp.0 += 1;
                     tp.1 += i.size;
@@ -269,14 +310,15 @@ impl App {
                 Action::Differs => df += 1,
             }
         }
-        (tp, tc, df)
+        (tp, tc, df, del)
     }
 
-    fn selection(&self) -> (usize, u64) {
-        self.items
-            .iter()
-            .filter(|i| i.checked && !i.done && i.action != Action::Differs)
-            .fold((0, 0), |(n, b), i| (n + 1, b + i.size))
+    /// Ticked work: (songs to copy, bytes to copy, songs to delete).
+    fn selection(&self) -> (usize, u64, usize) {
+        self.items.iter().filter(|i| i.checked && !i.done && i.action != Action::Differs).fold(
+            (0, 0, 0),
+            |(n, b, d), i| if i.action.is_delete() { (n, b, d + 1) } else { (n + 1, b + i.size, d) },
+        )
     }
 
     fn settings_changed(&mut self) {
@@ -296,13 +338,11 @@ impl App {
                     self.adb_error = e.clone();
                     self.push_log(format!("Download failed: {e}"));
                 }
-                Msg::Devices(r) => {
+                Msg::Devices(d) => {
                     self.polling = false;
+                    self.polled_once = true;
                     self.last_poll = Instant::now();
-                    match r {
-                        Ok(d) => self.set_devices(d),
-                        Err(e) => self.push_log(format!("adb: {e}")),
-                    }
+                    self.set_devices(d);
                 }
                 Msg::Log(s) => self.push_log(s),
                 Msg::Status(s) => self.status = s,
@@ -319,8 +359,21 @@ impl App {
                     self.task = None;
                     match r {
                         Ok(out) => {
+                            if let Some(t) = &mut self.scanned {
+                                if t.phone_root.is_empty() {
+                                    t.phone_root = out.root.clone();
+                                    if t.dev.link == Link::Mtp {
+                                        self.cfg.mtp_folder = out.root.clone();
+                                        self.cfg.save();
+                                    }
+                                }
+                            }
                             self.items = out.items;
                             self.stats = Some((out.pc, out.phone));
+                            if let Some(w) = out.warning {
+                                self.push_log(w.clone());
+                                self.toast(w, k::AMBER);
+                            }
                         }
                         Err(e) => {
                             self.scanned = None;
@@ -342,15 +395,19 @@ impl App {
                         }
                     }
                 }
-                Msg::SyncDone { copied, failed, cancelled, bytes } => {
+                Msg::SyncDone { copied, deleted, failed, cancelled, bytes } => {
                     self.task = None;
                     let took = self.progress.take().map(|p| p.started.elapsed().as_secs_f64()).unwrap_or(0.0);
-                    let songs = if copied == 1 { "song" } else { "songs" };
-                    let summary = format!(
-                        "Copied {copied} {songs} · {} in {}",
-                        sync::human_size(bytes),
-                        k::human_duration(took)
-                    );
+                    let songs = |n: usize| if n == 1 { "song" } else { "songs" };
+                    let mut parts = Vec::new();
+                    if copied > 0 || deleted == 0 {
+                        parts.push(format!("Copied {copied} {} · {}", songs(copied), sync::human_size(bytes)));
+                    }
+                    if deleted > 0 {
+                        parts.push(format!("deleted {deleted} {}", songs(deleted)));
+                    }
+                    let summary = format!("{} in {}", parts.join(" · "), k::human_duration(took));
+                    let summary = summary[..1].to_uppercase() + &summary[1..];
                     self.push_log(summary.clone());
                     if cancelled {
                         self.toast(format!("Stopped. {summary}"), k::AMBER);
@@ -408,28 +465,27 @@ impl App {
             if let Err(e) = a.start_server() {
                 s.log(format!("adb start-server: {e}"));
             }
-            let mut devs = a.devices();
-            let none_ready = devs.as_ref().map(|d| !d.iter().any(|d| d.ready())).unwrap_or(true);
-            if none_ready && !wifi.is_empty() {
+            let mut devs = gather_devices(Some(&a));
+            if !devs.iter().any(|d| d.ready()) && !wifi.is_empty() {
                 match a.connect(&wifi) {
                     Ok(m) => s.log(m),
                     Err(e) => s.log(format!("Wi-Fi reconnect to {wifi} failed: {e}")),
                 }
-                devs = a.devices();
+                devs = gather_devices(Some(&a));
             }
             s.send(Msg::Devices(devs));
         });
     }
 
-    fn set_devices(&mut self, d: Vec<Device>) {
+    fn set_devices(&mut self, d: Vec<PhoneDevice>) {
         self.devices = d;
         if self.ready_device().is_none() {
             if let Some(first) = self.devices.iter().find(|d| d.ready()) {
-                self.cfg.device = first.serial.clone();
+                self.cfg.device = first.id.clone();
                 self.cfg.save();
             }
         }
-        let now_ready = self.ready_device().map(|d| d.serial.clone());
+        let now_ready = self.ready_device().map(|d| d.id.clone());
         if now_ready.is_some() && now_ready != self.last_ready_serial {
             self.want_scan = true; // phone (re)connected: refresh automatically
         }
@@ -437,45 +493,57 @@ impl App {
     }
 
     fn poll_devices(&mut self) {
-        if self.adb_state != AdbState::Ready
+        if self.adb_state == AdbState::Searching
             || self.polling
             || self.task == Some(Task::Syncing)
             || self.last_poll.elapsed() < Duration::from_secs(3)
         {
             return;
         }
-        let Some(a) = self.adb.clone() else { return };
+        let a = self.adb.clone();
         self.polling = true;
-        self.spawn(move |s| s.send(Msg::Devices(a.devices())));
+        self.spawn(move |s| s.send(Msg::Devices(gather_devices(a.as_ref()))));
     }
 
     // ------------------------------------------------------------------ actions
 
     fn start_scan(&mut self) {
-        let Some(a) = self.adb.clone() else { return };
+        let a = self.adb.clone();
         if self.blocker().is_some() {
             return;
         }
         let Some(dev) = self.ready_device().cloned() else { return };
         let target = ScanTarget {
-            serial: dev.serial.clone(),
+            dev,
             pc_root: PathBuf::from(self.cfg.pc_folder.trim()),
             phone_root: self.phone_root(),
+            adb_folder: self.cfg.phone_folder.clone(),
         };
         self.cfg.save();
         self.want_scan = false;
         self.scanned = Some(target.clone());
         self.task = Some(Task::Scanning);
         self.status = "Scanning…".into();
-        let (audio_only, mode, dir) = (self.cfg.audio_only, self.cfg.match_mode, self.cfg.direction);
+        let (audio_only, mode, dir, sync_deletions) =
+            (self.cfg.audio_only, self.cfg.match_mode, self.cfg.direction, self.cfg.sync_deletions);
         self.spawn(move |s| {
-            let r = scan(&s, &a, &target, audio_only, mode, dir);
+            let r = scan(&s, a.as_ref(), &target, audio_only, mode, dir, sync_deletions);
             s.send(Msg::ScanDone(r));
         });
     }
 
-    fn start_sync(&mut self) {
-        let (Some(a), Some(t)) = (self.adb.clone(), self.scanned.clone()) else { return };
+    /// Start syncing the ticked songs. Deletions are confirmed first unless `confirmed`.
+    fn start_sync(&mut self, confirmed: bool) {
+        let a = self.adb.clone();
+        let Some(t) = self.scanned.clone() else { return };
+        if !confirmed {
+            let ticked = |act| self.items.iter().filter(|i| i.checked && !i.done && i.action == act).count();
+            let (on_pc, on_phone) = (ticked(Action::DeletePc), ticked(Action::DeletePhone));
+            if on_pc + on_phone > 0 {
+                self.confirm = Some((on_pc, on_phone));
+                return;
+            }
+        }
         let jobs: Vec<(usize, Item)> = self
             .items
             .iter()
@@ -486,7 +554,7 @@ impl App {
         if jobs.is_empty() {
             return;
         }
-        if !self.devices.iter().any(|d| d.serial == t.serial && d.ready()) {
+        if !self.devices.iter().any(|d| d.id == t.dev.id && d.ready()) {
             self.toast("The phone that was scanned is no longer connected.", k::RED);
             return;
         }
@@ -499,13 +567,13 @@ impl App {
         self.task = Some(Task::Syncing);
         self.progress = Some(SyncProgress {
             done: 0,
-            total: jobs.iter().map(|(_, i)| i.size).sum(),
+            total: jobs.iter().filter(|(_, i)| !i.action.is_delete()).map(|(_, i)| i.size).sum(),
             index: 0,
             count: jobs.len(),
             current: String::new(),
             started: Instant::now(),
         });
-        self.spawn(move |s| run_sync(&s, &a, &t, jobs, &cancel));
+        self.spawn(move |s| run_sync(&s, a.as_ref(), &t, jobs, &cancel));
     }
 
     fn retry_failed(&mut self) {
@@ -514,7 +582,7 @@ impl App {
                 it.checked = true;
             }
         }
-        self.start_sync();
+        self.start_sync(false);
     }
 
     fn pick_pc_folder(&mut self) {
@@ -536,6 +604,7 @@ impl App {
             Filter::All => true,
             Filter::ToPhone => it.action == Action::ToPhone,
             Filter::ToPc => it.action == Action::ToPc,
+            Filter::Deletes => it.action.is_delete(),
             Filter::Differs => it.action == Action::Differs,
         };
         f && (self.search.is_empty() || it.rel.to_lowercase().contains(&self.search.to_lowercase()))
@@ -559,20 +628,16 @@ impl App {
                 ui.label(RichText::new("Keep your music in sync between your PC and your phone.").color(k::DIM));
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let (text, color) = match self.adb_state {
-                    AdbState::Searching => ("Starting…".to_string(), k::DIM),
-                    AdbState::Missing | AdbState::Downloading => ("Setup needed".to_string(), k::AMBER),
-                    AdbState::Ready => match self.selected_device() {
-                        Some(d) if d.ready() => {
-                            let how = if d.wireless() { "Wi-Fi" } else { "USB" };
-                            let name = if d.model.is_empty() { d.serial.clone() } else { d.model.replace('_', " ") };
-                            (format!("{name} · {how}"), k::GREEN)
-                        }
-                        _ if self.devices.iter().any(|d| d.state == "unauthorized") => {
-                            ("Waiting for \"Allow\"".to_string(), k::AMBER)
-                        }
-                        _ => ("No phone connected".to_string(), k::RED),
-                    },
+                let (text, color) = if !self.polled_once {
+                    ("Looking for your phone…".to_string(), k::DIM)
+                } else if let Some(d) = self.ready_device() {
+                    (d.label(), k::GREEN)
+                } else if self.devices.iter().any(|d| d.state == "unauthorized") {
+                    ("Waiting for \"Allow\"".to_string(), k::AMBER)
+                } else if self.devices.iter().any(|d| d.state == "locked") {
+                    ("Unlock your phone".to_string(), k::AMBER)
+                } else {
+                    ("No phone connected".to_string(), k::RED)
                 };
                 k::status_pill(ui, &text, color);
             });
@@ -661,39 +726,6 @@ impl App {
     fn ui_phone_card(&mut self, ui: &mut egui::Ui, w: f32, h: f32) {
         let busy = self.task.is_some();
         Self::card_frame(ui, w, h, |ui| {
-            // ---- one-time setup: adb missing
-            if matches!(self.adb_state, AdbState::Missing | AdbState::Downloading | AdbState::Searching) {
-                ui.horizontal(|ui| {
-                    k::icon_badge(ui, "🧰", k::AMBER);
-                    ui.vertical(|ui| {
-                        k::caption(ui, "ONE-TIME SETUP");
-                        ui.label(RichText::new("Install phone tools").font(font(17.0, W::Bold)));
-                    });
-                });
-                ui.label(RichText::new("Musinc uses Google's free Android platform-tools (about 7 MB) to talk to your phone.").color(k::DIM));
-                if !self.adb_error.is_empty() {
-                    ui.colored_label(k::RED, &self.adb_error);
-                }
-                ui.horizontal(|ui| match self.adb_state {
-                    AdbState::Downloading | AdbState::Searching => {
-                        ui.spinner();
-                        ui.label(RichText::new(if self.adb_state == AdbState::Searching { "Looking…" } else { "Downloading…" }).color(k::DIM));
-                    }
-                    _ => {
-                        if k::primary_button(ui, "Download & install", true).clicked() {
-                            self.adb_state = AdbState::Downloading;
-                            self.adb_error.clear();
-                            self.spawn(|s| s.send(Msg::AdbDownloaded(adb::download_platform_tools())));
-                        }
-                        if k::link(ui, "I already have it").clicked() {
-                            self.adb_state = AdbState::Searching;
-                            self.spawn(|s| s.send(Msg::AdbFound(adb::find_adb())));
-                        }
-                    }
-                });
-                return;
-            }
-
             let ready = self.ready_device().cloned();
             match ready {
                 // ---- connected
@@ -701,16 +733,15 @@ impl App {
                     ui.horizontal(|ui| {
                         k::icon_badge(ui, "📱", k::GREEN);
                         ui.vertical(|ui| {
-                            k::caption(ui, if dev.wireless() { "PHONE · WI-FI" } else { "PHONE · USB" });
-                            let ready_devs: Vec<Device> = self.devices.iter().filter(|d| d.ready()).cloned().collect();
-                            let name = |d: &Device| if d.model.is_empty() { d.serial.clone() } else { d.model.replace('_', " ") };
+                            k::caption(ui, &format!("PHONE · {}", dev.how().to_uppercase()));
+                            let ready_devs: Vec<PhoneDevice> = self.devices.iter().filter(|d| d.ready()).cloned().collect();
                             if ready_devs.len() > 1 && !busy {
                                 egui::ComboBox::from_id_salt("device")
-                                    .selected_text(RichText::new(name(&dev)).font(font(16.0, W::Bold)))
+                                    .selected_text(RichText::new(&dev.name).font(font(16.0, W::Bold)))
                                     .show_ui(ui, |ui| {
                                         for d in &ready_devs {
-                                            if ui.selectable_label(d.serial == self.cfg.device, d.label()).clicked() {
-                                                self.cfg.device = d.serial.clone();
+                                            if ui.selectable_label(d.id == self.cfg.device, d.label()).clicked() {
+                                                self.cfg.device = d.id.clone();
                                                 self.items.clear();
                                                 self.stats = None;
                                                 self.scanned = None;
@@ -719,36 +750,59 @@ impl App {
                                         }
                                     });
                             } else {
-                                ui.add(egui::Label::new(RichText::new(name(&dev)).font(font(17.0, W::Bold))).truncate());
+                                ui.add(egui::Label::new(RichText::new(&dev.name).font(font(17.0, W::Bold))).truncate());
                             }
                         });
                     });
                     ui.add_space(4.0);
-                    ui.add(egui::Label::new(RichText::new(self.phone_root()).font(font(12.0, W::Mono)).color(k::FAINT)).truncate());
+                    let root = self.phone_root();
+                    let shown = if root.is_empty() { "Music folder (picked automatically)".to_string() } else { root };
+                    ui.add(egui::Label::new(RichText::new(shown).font(font(12.0, W::Mono)).color(k::FAINT)).truncate());
                     self.stats_line(ui, 1);
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
                         if k::steel_button(ui, "Change folder", !busy).clicked() {
-                            let start = self.phone_root();
-                            self.open_browser(start);
+                            let r = self.phone_root();
+                            self.open_browser(if r.is_empty() { "/".into() } else { r });
                         }
-                        if k::steel_button(ui, "Wi-Fi", !busy).on_hover_text("Connect without a cable").clicked() {
-                            self.wifi.open = true;
+                        if k::link(ui, "More ways to connect").clicked() {
+                            self.show_more = true;
                         }
                     });
                 }
-                // ---- waiting for the "Allow" prompt
+                // ---- waiting for the "Allow" prompt (USB debugging)
                 None if self.devices.iter().any(|d| d.state == "unauthorized") => {
                     ui.horizontal(|ui| {
                         k::icon_badge(ui, "🔐", k::AMBER);
                         ui.vertical(|ui| {
-                            k::caption(ui, "PHONE");
+                            k::caption(ui, "PHONE · USB DEBUGGING");
                             ui.label(RichText::new("Tap \"Allow\" on your phone").font(font(17.0, W::Bold)));
                         });
                     });
                     ui.label(RichText::new("A USB debugging prompt is waiting on the phone's screen. Tick \"Always allow from this computer\" so you're only asked once.").color(k::DIM));
                 }
-                // ---- nothing connected: guided steps
+                // ---- plugged in, but locked or set to "Charging only"
+                None if self.devices.iter().any(|d| d.state == "locked") => {
+                    let name = self.devices.iter().find(|d| d.state == "locked").map(|d| d.name.clone()).unwrap_or_default();
+                    ui.horizontal(|ui| {
+                        k::icon_badge(ui, "🔒", k::AMBER);
+                        ui.vertical(|ui| {
+                            k::caption(ui, "PHONE · PLUGGED IN");
+                            ui.add(egui::Label::new(RichText::new(name).font(font(17.0, W::Bold))).truncate());
+                        });
+                    });
+                    for (n, t) in [
+                        ("1", "Unlock your phone"),
+                        ("2", "Tap the USB notification and choose \"File transfer\""),
+                    ] {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(n).font(font(12.0, W::MonoBold)).color(k::BONE));
+                            ui.add(egui::Label::new(RichText::new(t).color(k::DIM)).wrap());
+                        });
+                    }
+                    ui.label(RichText::new("Musinc continues by itself as soon as the phone shares its files.").color(k::FAINT));
+                }
+                // ---- nothing connected: guided steps (no Developer options needed)
                 None => {
                     ui.horizontal(|ui| {
                         k::icon_badge(ui, "📱", k::DIM);
@@ -757,20 +811,21 @@ impl App {
                             ui.label(RichText::new("Connect your phone").font(font(17.0, W::Bold)));
                         });
                     });
-                    for (n, t) in [("1", "Turn on USB debugging on the phone"), ("2", "Plug in the cable and tap \"Allow\"")] {
+                    for (n, t) in [
+                        ("1", "Plug it into this PC with a USB cable"),
+                        ("2", "Unlock it, tap the USB notification and choose \"File transfer\""),
+                    ] {
                         ui.horizontal(|ui| {
                             ui.label(RichText::new(n).font(font(12.0, W::MonoBold)).color(k::BONE));
-                            ui.label(RichText::new(t).color(k::DIM));
+                            ui.add(egui::Label::new(RichText::new(t).color(k::DIM)).wrap());
                         });
                     }
-                    ui.horizontal(|ui| {
-                        if k::steel_button(ui, "Use Wi-Fi instead", true).clicked() {
-                            self.wifi.open = true;
-                        }
-                        if k::link(ui, "How?").clicked() {
-                            self.show_help = true;
-                        }
-                    });
+                    if k::link(ui, "More ways to connect")
+                        .on_hover_text("No Developer options needed for the steps above.")
+                        .clicked()
+                    {
+                        self.show_more = true;
+                    }
                 }
             }
         });
@@ -782,7 +837,7 @@ impl App {
         let (x0, x1) = (r.left() + 10.0, r.right() - 10.0);
         let (y_top, y_bot) = (r.center().y - 22.0, r.center().y + 22.0);
         let scanned = self.stats.is_some() && self.task != Some(Task::Scanning);
-        let ((np, _), (nc, _), _) = self.counts();
+        let ((np, _), (nc, _), _, ndel) = self.counts();
 
         if self.task == Some(Task::Scanning) {
             let t = ui.input(|i| i.time) as f32;
@@ -799,6 +854,15 @@ impl App {
             k::dashed(p, egui::pos2(x0, r.center().y), egui::pos2(x1, r.center().y), k::white(60));
             p.circle_filled(r.center(), 16.0, Color32::from_rgb(10, 10, 10));
             p.text(r.center() - egui::vec2(0.0, 1.0), Align2::CENTER_CENTER, "⇄", font(18.0, W::Medium), k::DIM);
+            return;
+        }
+        if np == 0 && nc == 0 && ndel > 0 {
+            // only deletions waiting
+            k::dashed(p, egui::pos2(x0, r.center().y), egui::pos2(x1, r.center().y), k::white(40));
+            p.circle_filled(r.center(), 19.0, Color32::from_rgb(24, 10, 12));
+            p.circle_stroke(r.center(), 19.0, Stroke::new(1.5, k::RED));
+            p.text(r.center(), Align2::CENTER_CENTER, k::human_count(ndel), font(13.0, W::MonoBold), k::RED);
+            p.text(egui::pos2(r.center().x, r.center().y + 34.0), Align2::CENTER_CENTER, "to delete", font(11.5, W::MonoBold), k::RED);
             return;
         }
         if np == 0 && nc == 0 {
@@ -833,6 +897,10 @@ impl App {
         // tiny legend so the numbers explain themselves
         p.text(egui::pos2(r.center().x, y_top + 12.0), Align2::CENTER_CENTER, "to phone", font(10.5, W::Mono), k::FAINT);
         p.text(egui::pos2(r.center().x, y_bot + 12.0), Align2::CENTER_CENTER, "to PC", font(10.5, W::Mono), k::FAINT);
+        if ndel > 0 {
+            let txt = format!("{} to delete", k::human_count(ndel));
+            p.text(egui::pos2(r.center().x, y_bot + 30.0), Align2::CENTER_CENTER, txt, font(10.5, W::MonoBold), k::RED);
+        }
     }
 
     // ------------------------------------------------------------------ options row
@@ -840,9 +908,9 @@ impl App {
     fn ui_options(&mut self, ui: &mut egui::Ui) {
         let busy = self.task.is_some();
         ui.add_enabled_ui(!busy, |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.set_min_height(40.0);
-                ui.spacing_mut().item_spacing.x = 12.0;
+                ui.spacing_mut().item_spacing = egui::vec2(10.0, 10.0);
                 ui.label(RichText::new("Copy").color(k::DIM));
                 let dirs = [
                     (Direction::Both, "Both ways".to_string()),
@@ -852,7 +920,7 @@ impl App {
                 if k::segmented(ui, &mut self.cfg.direction, &dirs) {
                     self.settings_changed();
                 }
-                ui.add_space(14.0);
+                ui.add_space(8.0);
                 ui.label(RichText::new("Same song if").color(k::DIM)).on_hover_text(
                     "Folder + name: Rock/Song.mp3 must be Rock/Song.mp3 on the other side.\nName only: use this if your folders are organised differently on each side.",
                 );
@@ -860,14 +928,23 @@ impl App {
                 if k::segmented(ui, &mut self.cfg.match_mode, &modes) {
                     self.settings_changed();
                 }
-                ui.add_space(14.0);
+                ui.add_space(8.0);
                 if k::toggle(ui, &mut self.cfg.audio_only)
                     .on_hover_text("Off = also sync cover images, lyrics files and playlists")
                     .changed()
                 {
                     self.settings_changed();
                 }
-                ui.label(RichText::new("Audio files only").color(k::DIM));
+                ui.label(RichText::new("Audio only").color(k::DIM))
+                    .on_hover_text("Off = also sync cover images, lyrics files and playlists");
+                ui.add_space(8.0);
+                if k::toggle(ui, &mut self.cfg.sync_deletions)
+                    .on_hover_text(SYNC_DELETIONS_HELP)
+                    .changed()
+                {
+                    self.settings_changed();
+                }
+                ui.label(RichText::new("Sync deletions").color(k::DIM)).on_hover_text(SYNC_DELETIONS_HELP);
             });
         });
     }
@@ -912,7 +989,7 @@ impl App {
 
         // ---- toolbar
         let idle = self.task.is_none();
-        let ((np, _), (nc, _), nd) = self.counts();
+        let ((np, _), (nc, _), nd, ndel) = self.counts();
         ui.horizontal(|ui| {
             let mut opts = vec![(Filter::All, format!("All {}", self.items.len()))];
             if np > 0 {
@@ -920,6 +997,9 @@ impl App {
             }
             if nc > 0 {
                 opts.push((Filter::ToPc, format!("To PC {nc}")));
+            }
+            if ndel > 0 {
+                opts.push((Filter::Deletes, format!("Delete {ndel}")));
             }
             if nd > 0 {
                 opts.push((Filter::Differs, format!("Conflicts {nd}")));
@@ -993,9 +1073,12 @@ impl App {
             Action::ToPhone => ("TO PHONE", k::BLUE),
             Action::ToPc => ("TO PC", k::GREEN),
             Action::Differs => ("CONFLICT", k::AMBER),
+            Action::DeletePc => ("DELETE ON PC", k::RED),
+            Action::DeletePhone => ("DELETE ON PHONE", k::RED),
         };
         let chip_w = k::paint_chip(p, egui::pos2(x, cy), label, color);
         x += chip_w.max(78.0) + 12.0;
+        let deleting = it.action.is_delete();
 
         // right side: status + size
         let mut right = r.right() - 12.0;
@@ -1019,13 +1102,17 @@ impl App {
             Some((f, n)) => (f.to_string(), n.to_string()),
             None => (String::new(), it.rel.clone()),
         };
-        let name_color = if it.done { k::DIM } else { k::BONE };
+        let name_color = if it.done || deleting { k::DIM } else { k::BONE };
         k::paint_text_trunc(p, egui::pos2(x, cy - 9.0), &name, font(14.5, W::Semi), name_color, text_w);
         let folder = if folder.is_empty() { "(top folder)".to_string() } else { folder };
         k::paint_text_trunc(p, egui::pos2(x, cy + 10.0), &folder, font(12.0, W::Medium), k::FAINT, text_w);
 
         if let Some(e) = &it.error {
-            resp.on_hover_text(format!("Couldn't copy: {e}"));
+            resp.on_hover_text(format!("Couldn't {}: {e}", if deleting { "delete" } else { "copy" }));
+        } else if it.action == Action::DeletePc {
+            resp.on_hover_text("Deleted from your phone since the last sync.\nTicked: the PC copy goes to the Recycle Bin.\nUntick to keep it.");
+        } else if it.action == Action::DeletePhone {
+            resp.on_hover_text("Deleted from your PC since the last sync.\nTicked: the phone copy is deleted (permanently).\nUntick to keep it.");
         } else if it.action == Action::Differs {
             resp.on_hover_text("This song is on both sides but the files differ (usually edited tags).\nMusinc never overwrites, so it's left alone.");
         } else if idle {
@@ -1043,7 +1130,7 @@ impl App {
             let left = if speed > 1.0 { (pr.total.saturating_sub(pr.done)) as f64 / speed } else { 0.0 };
             let (index, count, current, done, total) = (pr.index, pr.count, pr.current.clone(), pr.done, pr.total);
             ui.horizontal(|ui| {
-                ui.label(RichText::new(format!("Copying {} of {}", index.max(1), count)).font(font(15.0, W::Bold)));
+                ui.label(RichText::new(format!("Syncing {} of {}", index.max(1), count)).font(font(15.0, W::Bold)));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.label(RichText::new(format!("{:.0}%", frac * 100.0)).font(font(22.0, W::MonoBold)));
                     ui.add(egui::Label::new(RichText::new(current).color(k::DIM)).truncate());
@@ -1077,19 +1164,29 @@ impl App {
             } else if let Some(b) = self.blocker() {
                 ui.label(RichText::new(b).color(k::DIM));
             } else if self.stats.is_some() && !self.items.is_empty() {
-                let ((np, _), (nc, _), _) = self.counts();
-                ui.label(RichText::new(format!("{np} to copy to your phone · {nc} to copy to your PC")).color(k::DIM));
+                let ((np, _), (nc, _), _, ndel) = self.counts();
+                let mut hint = format!("{np} to copy to your phone · {nc} to copy to your PC");
+                if ndel > 0 {
+                    hint += &format!(" · {ndel} to delete");
+                }
+                ui.label(RichText::new(hint).color(k::DIM));
             }
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let scanning = self.task == Some(Task::Scanning);
                 let ready = self.blocker().is_none();
-                let (n, bytes) = self.selection();
+                let (copies, bytes, deletes) = self.selection();
+                let n = copies + deletes;
                 let has_failed = self.items.iter().any(|i| i.error.is_some() && !i.done);
                 if self.stats.is_some() && n > 0 && !scanning {
-                    let label = format!("Sync {n} {} · {}", if n == 1 { "song" } else { "songs" }, sync::human_size(bytes));
+                    let songs = |n: usize| if n == 1 { "song" } else { "songs" };
+                    let label = match (copies, deletes) {
+                        (c, 0) => format!("Sync {c} {} · {}", songs(c), sync::human_size(bytes)),
+                        (0, d) => format!("Delete {d} {}", songs(d)),
+                        (c, d) => format!("Sync {} changes · {}", c + d, sync::human_size(bytes)),
+                    };
                     if k::primary_button(ui, &label, ready).clicked() {
-                        self.start_sync();
+                        self.start_sync(false);
                     }
                     if k::steel_button_sized(ui, "Rescan", ready, 42.0).clicked() {
                         self.start_scan();
@@ -1134,6 +1231,9 @@ impl App {
                 ui.add_space(8.0);
                 let adb = self.adb.clone();
                 let enabled = !self.wifi.busy && adb.is_some();
+                if adb.is_none() {
+                    ui.label(RichText::new("Wi-Fi needs Google's platform-tools first - get them under \"More ways to connect\".").color(k::AMBER));
+                }
                 if k::steel_button(ui, "🔎  Find my phone", enabled).clicked() {
                     let a = adb.clone().unwrap();
                     self.wifi.busy = true;
@@ -1181,7 +1281,7 @@ impl App {
                                 Err(e) => format!("Couldn't connect: {e}"),
                             };
                             s.send(Msg::WifiStatus(msg, true));
-                            s.send(Msg::Devices(a.devices()));
+                            s.send(Msg::Devices(gather_devices(Some(&a))));
                         });
                     }
                 });
@@ -1197,6 +1297,104 @@ impl App {
                 });
             });
         self.wifi.open = open;
+    }
+
+    fn ui_confirm(&mut self, ctx: &egui::Context) {
+        let Some((on_pc, on_phone)) = self.confirm else { return };
+        let songs = |n: usize| if n == 1 { "song" } else { "songs" };
+        let mut go = false;
+        let mut cancel = false;
+        egui::Window::new(RichText::new("Delete songs?").font(font(17.0, W::Bold)))
+            .collapsible(false)
+            .resizable(false)
+            .default_width(430.0)
+            .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.label(RichText::new("These were deleted on one side since the last sync.").color(k::DIM));
+                ui.add_space(8.0);
+                if on_pc > 0 {
+                    ui.label(RichText::new(format!("•  {on_pc} {} from your PC", songs(on_pc))).font(font(15.0, W::Semi)));
+                    ui.label(RichText::new("    They go to the Recycle Bin, so you can restore them.").color(k::FAINT));
+                }
+                if on_phone > 0 {
+                    ui.label(RichText::new(format!("•  {on_phone} {} from your phone", songs(on_phone))).font(font(15.0, W::Semi)));
+                    ui.label(RichText::new("    This is permanent - phones have no recycle bin over USB.").color(k::AMBER));
+                }
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    if k::primary_button(ui, "Delete and sync", true).clicked() {
+                        go = true;
+                    }
+                    if k::steel_button(ui, "Cancel", true).clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        if go {
+            self.confirm = None;
+            self.start_sync(true);
+        } else if cancel || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.confirm = None;
+        }
+    }
+
+    fn ui_more(&mut self, ctx: &egui::Context) {
+        if !self.show_more {
+            return;
+        }
+        let mut open = true;
+        egui::Window::new(RichText::new("Ways to connect").font(font(17.0, W::Bold)))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(480.0)
+            .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                k::caption(ui, "RECOMMENDED · NO DEVELOPER OPTIONS");
+                ui.label(RichText::new("USB cable in File transfer mode").font(font(15.0, W::Bold)));
+                ui.label(RichText::new("Plug the phone in, unlock it, tap the USB notification and choose \"File transfer\". Banking and other apps that refuse to run with Developer options on keep working.").color(k::DIM));
+                ui.add_space(12.0);
+                k::caption(ui, "NEEDS DEVELOPER OPTIONS");
+                ui.label(RichText::new("USB debugging or Wi-Fi").font(font(15.0, W::Bold)));
+                ui.label(RichText::new("Faster with very large libraries, and Wi-Fi needs no cable. Some apps won't open while Developer options are on - you can switch them off again after syncing.").color(k::DIM));
+                ui.add_space(6.0);
+                match self.adb_state {
+                    AdbState::Ready => {
+                        ui.horizontal(|ui| {
+                            if k::steel_button(ui, "Set up Wi-Fi", true).clicked() {
+                                self.wifi.open = true;
+                            }
+                            if k::link(ui, "Turn on USB debugging").clicked() {
+                                self.show_help = true;
+                            }
+                        });
+                    }
+                    AdbState::Missing => {
+                        ui.label(RichText::new("This needs Google's free Android platform-tools (about 7 MB).").color(k::FAINT));
+                        ui.horizontal(|ui| {
+                            if k::steel_button(ui, "Download platform-tools", true).clicked() {
+                                self.adb_state = AdbState::Downloading;
+                                self.adb_error.clear();
+                                self.spawn(|s| s.send(Msg::AdbDownloaded(adb::download_platform_tools())));
+                            }
+                            if k::link(ui, "I already have it").clicked() {
+                                self.adb_state = AdbState::Searching;
+                                self.spawn(|s| s.send(Msg::AdbFound(adb::find_adb())));
+                            }
+                        });
+                    }
+                    AdbState::Downloading | AdbState::Searching => {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(RichText::new("Getting platform-tools…").color(k::DIM));
+                        });
+                    }
+                }
+                if !self.adb_error.is_empty() {
+                    ui.label(RichText::new(&self.adb_error).color(k::RED));
+                }
+            });
+        self.show_more = open;
     }
 
     fn ui_help(&mut self, ctx: &egui::Context) {
@@ -1257,17 +1455,20 @@ impl App {
     }
 
     fn load_dir(&mut self, path: String) {
-        let (Some(a), Some(d)) = (self.adb.clone(), self.ready_device().cloned()) else { return };
+        let Some(d) = self.ready_device().cloned() else { return };
+        let a = self.adb.clone();
         self.browser.path = path.clone();
         self.browser.dirs.clear();
         self.browser.loading = true;
         self.browser.error.clear();
         self.spawn(move |s| {
-            let r = match a.is_dir(&d.serial, &path) {
-                Ok(true) => a.list_dirs(&d.serial, &path),
-                Ok(false) => Err("This folder doesn't exist on the phone yet - it will be created when syncing.".into()),
-                Err(e) => Err(e),
-            };
+            let r = Conn::open(a.as_ref(), &d).and_then(|mut c| {
+                if c.is_dir(&path)? {
+                    c.list_dirs(&path)
+                } else {
+                    Err("This folder doesn't exist on the phone yet - it will be created when syncing.".into())
+                }
+            });
             s.send(Msg::Dirs(path, r));
         });
     }
@@ -1293,11 +1494,17 @@ impl App {
                             Some(i) => p[..i].to_string(),
                         });
                     }
-                    if k::link(ui, "Internal storage").clicked() {
-                        nav = Some("/sdcard".into());
-                    }
-                    if k::link(ui, "SD card").clicked() {
-                        nav = Some("/storage".into());
+                    if self.is_mtp() {
+                        if k::link(ui, "All storage").clicked() {
+                            nav = Some("/".into());
+                        }
+                    } else {
+                        if k::link(ui, "Internal storage").clicked() {
+                            nav = Some("/sdcard".into());
+                        }
+                        if k::link(ui, "SD card").clicked() {
+                            nav = Some("/storage".into());
+                        }
                     }
                 });
                 let mut path = self.browser.path.clone();
@@ -1344,7 +1551,8 @@ impl App {
             self.load_dir(p);
         }
         if choose {
-            self.cfg.phone_folder = self.browser.path.clone();
+            let chosen = self.browser.path.clone();
+            self.set_phone_root(chosen);
             self.items.clear();
             self.stats = None;
             self.scanned = None;
@@ -1367,11 +1575,12 @@ impl eframe::App for App {
         #[cfg(debug_assertions)]
         if self.task.is_none()
             && self.progress.is_none()
-            && self.selection().0 > 0
+            && { let (c, _, d) = self.selection(); c + d > 0 }
             && std::env::var_os("MUSINC_DEMO_SYNC").is_some()
             && self.toast.is_none()
+            && self.confirm.is_none()
         {
-            self.start_sync();
+            self.start_sync(false); // deletions still show the confirmation
         }
         // smooth animations while busy, otherwise a slow tick to notice phones being plugged in
         if self.task.is_some() {
@@ -1403,6 +1612,8 @@ impl eframe::App for App {
         });
         self.ui_wifi(&ctx);
         self.ui_browser(&ctx);
+        self.ui_confirm(&ctx);
+        self.ui_more(&ctx);
         self.ui_help(&ctx);
         self.ui_log(&ctx);
     }
@@ -1410,27 +1621,56 @@ impl eframe::App for App {
 
 // ---------------------------------------------------------------------- workers
 
-fn scan(s: &Sink, a: &Adb, t: &ScanTarget, audio_only: bool, mode: MatchMode, dir: Direction) -> Result<ScanOut, String> {
+/// Every phone Musinc can see: adb (USB/Wi-Fi debugging) and File transfer (MTP).
+fn gather_devices(adb: Option<&Adb>) -> Vec<PhoneDevice> {
+    let mut v: Vec<PhoneDevice> = adb
+        .and_then(|a| a.devices().ok())
+        .unwrap_or_default()
+        .iter()
+        .map(phone::from_adb)
+        .collect();
+    v.extend(phone::mtp_devices());
+    v
+}
+
+fn scan(
+    s: &Sink,
+    a: Option<&Adb>,
+    t: &ScanTarget,
+    audio_only: bool,
+    mode: MatchMode,
+    dir: Direction,
+    sync_deletions: bool,
+) -> Result<ScanOut, String> {
     s.status("Reading your PC folder…");
     let pc = sync::scan_pc(&t.pc_root, audio_only)?;
     s.log(format!("PC: {} files in {}", pc.len(), t.pc_root.display()));
 
+    s.status("Connecting to your phone…");
+    let mut c = Conn::open(a, &t.dev)?;
+    let root = if t.phone_root.is_empty() { c.default_root(&t.adb_folder)? } else { t.phone_root.clone() };
+
     s.status("Reading your phone folder…");
-    let phone: Vec<Entry> = if a.is_dir(&t.serial, &t.phone_root)? {
-        a.list_files(&t.serial, &t.phone_root)?
+    let phone: Vec<Entry> = if c.is_dir(&root)? {
+        c.list_files(&root)?
             .into_iter()
             .filter(|f| sync::include(&f.rel, audio_only))
             .map(|f| Entry { rel: f.rel, size: f.size })
             .collect()
     } else if dir == Direction::ToPc {
-        return Err(format!("Folder {} does not exist on the phone", t.phone_root));
+        return Err(format!("Folder {root} does not exist on the phone"));
     } else {
-        s.log(format!("{} doesn't exist on the phone yet - it will be created.", t.phone_root));
+        s.log(format!("{root} doesn't exist on the phone yet - it will be created."));
         Vec::new()
     };
-    s.log(format!("Phone: {} files in {}", phone.len(), t.phone_root));
+    s.log(format!("Phone ({}): {} files in {root}", t.dev.how(), phone.len()));
+    let hid = history::id(&t.pc_root, &t.dev.name, &root);
+    let mut known = history::load(&hid);
+    let (items, warning) = sync::compare_with(&pc, &phone, mode, dir, sync_deletions.then_some(&known));
+    sync::update_history(&mut known, &pc, &phone, audio_only);
+    history::save(&hid, &known);
     let tot = |v: &[Entry]| (v.len(), v.iter().map(|e| e.size).sum::<u64>());
-    Ok(ScanOut { pc: tot(&pc), phone: tot(&phone), items: sync::compare(&pc, &phone, mode, dir) })
+    Ok(ScanOut { pc: tot(&pc), phone: tot(&phone), items, root, warning })
 }
 
 fn local_path(root: &Path, rel: &str) -> PathBuf {
@@ -1441,10 +1681,23 @@ fn remote_path(root: &str, rel: &str) -> String {
     if root == "/" { format!("/{rel}") } else { format!("{root}/{rel}") }
 }
 
-fn run_sync(s: &Sink, a: &Adb, t: &ScanTarget, jobs: Vec<(usize, Item)>, cancel: &AtomicBool) {
-    let total: u64 = jobs.iter().map(|(_, i)| i.size).sum();
+fn run_sync(s: &Sink, a: Option<&Adb>, t: &ScanTarget, jobs: Vec<(usize, Item)>, cancel: &AtomicBool) {
+    let mut c = match Conn::open(a, &t.dev) {
+        Ok(c) => c,
+        Err(e) => {
+            for (idx, _) in &jobs {
+                s.send(Msg::ItemDone(*idx, Err(e.clone())));
+            }
+            s.log(format!("Couldn't connect to the phone: {e}"));
+            s.send(Msg::SyncDone { copied: 0, deleted: 0, failed: jobs.len(), cancelled: false, bytes: 0 });
+            return;
+        }
+    };
+    let total: u64 = jobs.iter().filter(|(_, i)| !i.action.is_delete()).map(|(_, i)| i.size).sum();
     let mut done_bytes = 0u64;
-    let (mut copied, mut failed, mut copied_bytes) = (0usize, 0usize, 0u64);
+    let (mut copied, mut deleted, mut failed, mut copied_bytes) = (0usize, 0usize, 0usize, 0u64);
+    let hid = history::id(&t.pc_root, &t.dev.name, &t.phone_root);
+    let mut known = history::load(&hid);
     let mut pushed = Vec::new();
 
     // Create all needed folders on the phone in a few quick calls.
@@ -1457,7 +1710,7 @@ fn run_sync(s: &Sink, a: &Adb, t: &ScanTarget, jobs: Vec<(usize, Item)>, cancel:
     dirs.sort();
     dirs.dedup();
     if !dirs.is_empty() {
-        if let Err(e) = a.mkdirs(&t.serial, &dirs) {
+        if let Err(e) = c.mkdirs(&dirs) {
             s.log(format!("Could not create folders on phone: {e}"));
         }
     }
@@ -1469,13 +1722,18 @@ fn run_sync(s: &Sink, a: &Adb, t: &ScanTarget, jobs: Vec<(usize, Item)>, cancel:
             cancelled = true;
             break;
         }
-        let arrow = if item.action == Action::ToPhone { "→ phone" } else { "→ PC" };
+        let arrow = match item.action {
+            Action::ToPhone => "→ phone",
+            Action::ToPc => "→ PC",
+            Action::DeletePc => "deleted from PC",
+            _ => "deleted from phone",
+        };
         s.send(Msg::Progress { done: done_bytes, total, index: k + 1, count: n, current: item.rel.clone() });
         let r = match item.action {
             Action::ToPhone => {
                 let src = local_path(&t.pc_root, &item.rel);
                 let dst = remote_path(&t.phone_root, &item.rel);
-                a.push(&t.serial, &src, &dst).map(|_| pushed.push(dst))
+                c.push(&src, &dst).map(|_| pushed.push(dst))
             }
             Action::ToPc => {
                 let src = remote_path(&t.phone_root, &item.rel);
@@ -1487,19 +1745,31 @@ fn run_sync(s: &Sink, a: &Adb, t: &ScanTarget, jobs: Vec<(usize, Item)>, cancel:
                         .parent()
                         .map(|p| std::fs::create_dir_all(p).map_err(|e| e.to_string()))
                         .unwrap_or(Ok(()))
-                        .and_then(|_| a.pull(&t.serial, &src, &dst));
+                        .and_then(|_| c.pull(&src, &dst));
                     if r.is_err() {
                         let _ = std::fs::remove_file(&dst); // don't leave half-copied songs behind
                     }
                     r
                 }
             }
+            Action::DeletePc => history::recycle(&local_path(&t.pc_root, &item.rel)),
+            Action::DeletePhone => {
+                let dst = remote_path(&t.phone_root, &item.rel);
+                c.delete(&dst).map(|_| pushed.push(dst))
+            }
             Action::Differs => Ok(()),
         };
+        let hkey = sync::key(&item.rel, MatchMode::Path);
         match &r {
+            Ok(()) if item.action.is_delete() => {
+                deleted += 1;
+                known.remove(&hkey);
+                s.log(format!("{arrow}  {}", item.rel));
+            }
             Ok(()) => {
                 copied += 1;
                 copied_bytes += item.size;
+                known.insert(hkey);
                 s.log(format!("{arrow}  {}", item.rel));
             }
             Err(e) => {
@@ -1508,14 +1778,17 @@ fn run_sync(s: &Sink, a: &Adb, t: &ScanTarget, jobs: Vec<(usize, Item)>, cancel:
             }
         }
         s.send(Msg::ItemDone(idx, r));
-        done_bytes += item.size;
+        if !item.action.is_delete() {
+            done_bytes += item.size;
+        }
         s.send(Msg::Progress { done: done_bytes, total, index: k + 1, count: n, current: item.rel.clone() });
     }
+    history::save(&hid, &known);
     if !pushed.is_empty() {
-        s.status("Letting the phone's music apps know about the new songs…");
-        a.media_scan(&t.serial, &pushed);
+        s.status("Letting the phone's music apps know about the changes…");
+        c.media_scan(&pushed);
     }
-    s.send(Msg::SyncDone { copied, failed, cancelled, bytes: copied_bytes });
+    s.send(Msg::SyncDone { copied, deleted, failed, cancelled, bytes: copied_bytes });
 }
 
 #[cfg(test)]
@@ -1537,6 +1810,10 @@ mod e2e {
         let pc_dir = phone_dir.parent().unwrap().join("pc_music");
         let _ = std::fs::remove_dir_all(&phone_dir);
         let _ = std::fs::remove_dir_all(&pc_dir);
+        // Keep the sync history away from the real %APPDATA%.
+        let appdata = phone_dir.parent().unwrap().join("appdata_e2e");
+        let _ = std::fs::remove_dir_all(&appdata);
+        std::env::set_var("APPDATA", &appdata);
 
         write(&pc_dir.join("Rock").join("Don't Stop Me Now.mp3"), 100);
         write(&pc_dir.join("Bollywood").join("तुम ही हो.flac"), 200);
@@ -1550,9 +1827,10 @@ mod e2e {
         let a = Adb::new(adb_exe);
         let (tx, rx) = channel();
         let s = Sink { tx, ctx: egui::Context::default() };
-        let t = ScanTarget { serial: "FAKE123".into(), pc_root: pc_dir.clone(), phone_root: "/sdcard/Music".into() };
+        let dev = PhoneDevice { id: "FAKE123".into(), link: Link::AdbUsb, state: "device".into(), name: "Test".into() };
+        let t = ScanTarget { dev, pc_root: pc_dir.clone(), phone_root: "/sdcard/Music".into(), adb_folder: String::new() };
 
-        let out = scan(&s, &a, &t, true, MatchMode::Path, Direction::Both).unwrap();
+        let out = scan(&s, Some(&a), &t, true, MatchMode::Path, Direction::Both, true).unwrap();
         assert_eq!(out.pc.0, 3);
         assert_eq!(out.phone.0, 3);
         let items = out.items;
@@ -1561,7 +1839,7 @@ mod e2e {
         assert_eq!(items.iter().filter(|i| i.action == Action::ToPc).count(), 2);
 
         let jobs: Vec<_> = items.iter().cloned().enumerate().collect();
-        run_sync(&s, &a, &t, jobs, &AtomicBool::new(false));
+        run_sync(&s, Some(&a), &t, jobs, &AtomicBool::new(false));
         let mut failures = Vec::new();
         while let Ok(m) = rx.try_recv() {
             match m {
@@ -1575,7 +1853,30 @@ mod e2e {
         assert!(pc_dir.join("AC-DC").join("It's a Long Way (Café) $x.mp3").is_file());
         assert!(pc_dir.join("Phone Only").join("Song (Live) [2024].m4a").is_file());
 
-        let again = scan(&s, &a, &t, true, MatchMode::Path, Direction::Both).unwrap();
+        let again = scan(&s, Some(&a), &t, true, MatchMode::Path, Direction::Both, true).unwrap();
         assert!(again.items.is_empty(), "still different after sync: {:?}", again.items);
+
+        // ---- deletion sync: remove one song on each side, the other side follows.
+        std::fs::remove_file(pc_dir.join("Shared Song.mp3")).unwrap();
+        std::fs::remove_file(phone_dir.join("Music").join("Rock").join("Don't Stop Me Now.mp3")).unwrap();
+        let off = scan(&s, Some(&a), &t, true, MatchMode::Path, Direction::Both, false).unwrap();
+        assert!(off.items.iter().all(|i| !i.action.is_delete()), "deletions offered while switched off");
+        let on = scan(&s, Some(&a), &t, true, MatchMode::Path, Direction::Both, true).unwrap();
+        let act = |r: &str| on.items.iter().find(|i| i.rel == r).map(|i| i.action);
+        assert_eq!(on.items.len(), 2, "{:?}", on.items);
+        assert_eq!(act("Shared Song.mp3"), Some(Action::DeletePhone));
+        assert_eq!(act("Rock/Don't Stop Me Now.mp3"), Some(Action::DeletePc));
+
+        let jobs: Vec<_> = on.items.iter().cloned().enumerate().collect();
+        run_sync(&s, Some(&a), &t, jobs, &AtomicBool::new(false));
+        while let Ok(m) = rx.try_recv() {
+            if let Msg::ItemDone(_, Err(e)) = m {
+                panic!("delete failed: {e}");
+            }
+        }
+        assert!(!phone_dir.join("Music").join("Shared Song.mp3").exists());
+        assert!(!pc_dir.join("Rock").join("Don't Stop Me Now.mp3").exists());
+        let last = scan(&s, Some(&a), &t, true, MatchMode::Path, Direction::Both, true).unwrap();
+        assert!(last.items.is_empty(), "not in sync after deleting: {:?}", last.items);
     }
 }
