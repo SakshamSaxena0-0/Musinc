@@ -77,7 +77,10 @@ progress screen can be checked without clicking.
 | `src/ui_kit.rs` | visual style: grain background, fonts, glossy/steel buttons, segmented controls, toggles |
 | `src/app.rs` | the window, user flow and background workers |
 
-## Credits
+## License
 
-Fonts: [Manrope](https://github.com/sharanda/manrope) and [JetBrains Mono](https://github.com/JetBrains/JetBrainsMono),
-both under the SIL Open Font License (see `assets/licenses`).
+Musinc is released under the [MIT License](LICENSE).
+
+The bundled fonts, [Manrope](https://github.com/sharanda/manrope) and
+[JetBrains Mono](https://github.com/JetBrains/JetBrainsMono), keep their own
+SIL Open Font License (see `assets/licenses`).

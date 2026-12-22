@@ -3,6 +3,8 @@ name = "musinc"
 version = "1.0.0"
 edition = "2021"
 description = "Two-way music folder sync between a Windows PC and an Android phone (USB or Wi-Fi)"
+license = "MIT"
+repository = "https://github.com/SakshamSaxena0-0/Musinc"
 
 [dependencies]
 eframe = "0.38"
