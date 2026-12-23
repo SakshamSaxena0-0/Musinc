@@ -357,15 +357,12 @@ impl Mtp {
             let mut pv = PROPVARIANT::default();
             (*pv.Anonymous.Anonymous).vt = VT_LPWSTR;
             (*pv.Anonymous.Anonymous).Anonymous.pwszVal = PWSTR(buf);
-            eprintln!("[mtp delete] add id {id}");
             let added = ids.Add(&pv);
             let _ = PropVariantClear(&mut pv);
             added.map_err(|e| err("delete", e))?;
-            eprintln!("[mtp delete] calling Delete");
             self.content
                 .Delete(PORTABLE_DEVICE_DELETE_NO_RECURSION.0 as u32, &ids, std::ptr::null_mut())
                 .map_err(|e| err("delete", e))?;
-            eprintln!("[mtp delete] Delete returned");
         }
         if let Some((dir, _)) = remote.rsplit_once('/') {
             if let Some(pid) = self.paths.get(&norm(dir).to_lowercase()).cloned() {
@@ -462,19 +459,31 @@ mod tests {
         let mut m = super::Mtp::open(&d.id).unwrap();
         let st = m.storages().unwrap();
         let remote = format!("/{}/Musinc test/musinc-test-{}.txt", st[0], std::process::id());
+        let t = std::time::Instant::now();
         m.push(&src, &remote).expect("push");
+        println!("push: {:?}", t.elapsed());
         // Fresh connection, so nothing comes from the cache.
+        let t = std::time::Instant::now();
         drop(m);
         let mut m = super::Mtp::open(&d.id).unwrap();
+        println!("close+reopen after push: {:?}", t.elapsed());
         let back = dir.join("down.txt");
         m.pull(&remote, &back).expect("pull back");
         assert_eq!(std::fs::read(&back).unwrap(), data);
         println!("pushed and read back {remote}: identical");
         // Then delete exactly that file again, and check it's gone.
+        let t = std::time::Instant::now();
         m.delete(&remote).expect("delete");
+        println!("delete: {:?}", t.elapsed());
+        let t = std::time::Instant::now();
         drop(m);
+        println!("close: {:?}", t.elapsed());
+        let t = std::time::Instant::now();
         let mut m = super::Mtp::open(&d.id).unwrap();
+        println!("reopen: {:?}", t.elapsed());
+        let t = std::time::Instant::now();
         assert!(m.resolve(&remote).unwrap().is_none(), "still on the phone after delete");
+        println!("resolve: {:?}", t.elapsed());
         println!("deleted {remote} again");
     }
 
@@ -491,9 +500,7 @@ mod tests {
         for f in files {
             if f.rel.starts_with("musinc-test-") && f.rel.ends_with(".txt") && !f.rel.contains('/') {
                 let path = format!("{dir}/{}", f.rel);
-                eprintln!("deleting {path}");
                 m.delete(&path).expect("delete");
-                eprintln!("deleted {path}");
             }
         }
     }
